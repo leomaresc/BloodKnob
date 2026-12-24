@@ -21,8 +21,8 @@ static const GUID bk_CLSID_MMDeviceEnumerator = {0xBCDE0395,0xE52F,0x467C,{0x8E,
 static const GUID bk_IID_IMMDeviceEnumerator = {0xA95664D2,0x9614,0x4F35,{0xA7,0x46,0xDE,0x8D,0xB6,0x36,0x17,0xE6}};
 static const GUID bk_IID_IAudioEndpointVolume = {0x5CDF2C82,0x841E,0x4546,{0x97,0x22,0x0C,0xF7,0x40,0x78,0x22,0x9A}};
 static const GUID bk_IID_IAudioSessionManager2 = {0x77AA99A0,0x1BD6,0x484F,{0x8B,0xC7,0x2C,0x65,0x4C,0x9A,0x9B,0x6F}};
-static const GUID bk_IID_IAudioSessionControl2 = {0xBFA971F1,0x4D5E,0x40BB,{0x93,0x5E,0x96,0x70,0x39,0xBF,0xEE,0x4B}};
-static const GUID bk_IID_ISimpleAudioVolume = {0xBFB7FF88,0x7239,0x4FC9,{0x8F,0xA2,0x07,0xC9,0x50,0xBE,0x9C,0x6D}};
+static const GUID bk_IID_IAudioSessionControl2 = {0xBFB7FF88,0x7239,0x4FC9,{0x8F,0xA2,0x07,0xC9,0x50,0xBE,0x9C,0x6D}}; /* SDK: audiopolicy.h IID_IAudioSessionControl2 */
+static const GUID bk_IID_ISimpleAudioVolume = {0x87CE5498,0x68D6,0x44E5,{0x92,0x15,0x6D,0xA4,0x7E,0xF8,0x83,0xD8}}; /* SDK: Audioclient.h IID_ISimpleAudioVolume */
 
 unsigned long long bk_tick_ms(void) { return (unsigned long long)GetTickCount64(); }
 
@@ -437,22 +437,22 @@ static void bk_surf_fill_rounded(HDC dc, int w, int h, unsigned int argb) {
   HBRUSH br = CreateSolidBrush(bk_rgb_of(argb));
   HPEN pen = CreatePen(PS_NULL, 0, 0);
   HGDIOBJ ob = SelectObject(dc, br); HGDIOBJ op = SelectObject(dc, pen);
-  RoundRect(dc, 0, 0, w, h, 18, 18);
+  RoundRect(dc, 0, 0, w, h, 28, 28);
   SelectObject(dc, op); SelectObject(dc, ob); DeleteObject(pen); DeleteObject(br);
   (void)bk_blend_argb_over;
 }
 static void bk_surf_present(BkSurf *s) {
   unsigned int *px = (unsigned int *)s->bits;
   size_t n = (size_t)s->w * (size_t)s->h;
-  for (size_t i = 0; i < n; i++) { unsigned int v = px[i]; unsigned int a = v >> 24; if (!a) continue; unsigned int r=(((v>>16)&0xFFu)*a)/255; unsigned int g=(((v>>8)&0xFFu)*a)/255; unsigned int b=((v&0xFFu)*a)/255; px[i]=(a<<24)|(r<<16)|(g<<8)|b; }
+  for (size_t i = 0; i < n; i++) { unsigned int v = px[i]; unsigned int a = v >> 24; if (!a) continue; unsigned int r = (((v >> 16) & 0xFFu) * a) / 255; unsigned int g = (((v >> 8) & 0xFFu) * a) / 255; unsigned int b = ((v & 0xFFu) * a) / 255; px[i] = (a << 24) | (r << 16) | (g << 8) | b; }
   HWND hwnd = bk_osd_ensure();
   if (hwnd) {
-    RECT rc; memset(&rc,0,sizeof(rc));
-    if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &rc, 0)) { rc.left=0; rc.top=0; rc.right=(LONG)GetSystemMetrics(SM_CXSCREEN); rc.bottom=(LONG)GetSystemMetrics(SM_CYSCREEN); }
-    int x = rc.left + ((rc.right-rc.left) - s->w) / 2;
+    RECT rc; memset(&rc, 0, sizeof(rc));
+    if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &rc, 0)) { rc.left = 0; rc.top = 0; rc.right = (LONG)GetSystemMetrics(SM_CXSCREEN); rc.bottom = (LONG)GetSystemMetrics(SM_CYSCREEN); }
+    int x = rc.left + ((rc.right - rc.left) - s->w) / 2;
     int y = rc.bottom - s->h - 12;
-    POINT dst; dst.x=x; dst.y=y; SIZE sz; sz.cx=s->w; sz.cy=s->h; POINT src; src.x=0; src.y=0;
-    BLENDFUNCTION bf; bf.BlendOp=AC_SRC_OVER; bf.BlendFlags=0; bf.SourceConstantAlpha=255; bf.AlphaFormat=AC_SRC_ALPHA;
+    POINT dst; dst.x = x; dst.y = y; SIZE sz; sz.cx = s->w; sz.cy = s->h; POINT src; src.x = 0; src.y = 0;
+    BLENDFUNCTION bf; bf.BlendOp = AC_SRC_OVER; bf.BlendFlags = 0; bf.SourceConstantAlpha = 255; bf.AlphaFormat = AC_SRC_ALPHA;
     UpdateLayeredWindow(hwnd, NULL, &dst, &sz, s->dc, &src, 0, &bf, ULW_ALPHA);
     SetWindowPos(hwnd, HWND_TOPMOST, x, y, s->w, s->h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
   }
@@ -460,85 +460,240 @@ static void bk_surf_present(BkSurf *s) {
 static void bk_surf_end(BkSurf *s) {
   if (s->dc) { if (s->old) SelectObject(s->dc, s->old); DeleteDC(s->dc); }
   if (s->bmp) DeleteObject(s->bmp);
-  memset(s,0,sizeof(*s));
+  memset(s, 0, sizeof(*s));
 }
-static HFONT bk_font(int size, int bold) { return CreateFontW(size, 0, 0, 0, bold ? FW_SEMIBOLD : FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI"); }
 static void bk_draw_text(HDC dc, const wchar_t *txt, RECT *rc, unsigned int argb, HFONT font, UINT fmt) {
   HGDIOBJ of = SelectObject(dc, font);
   SetTextColor(dc, bk_rgb_of(argb));
   DrawTextW(dc, txt, -1, rc, fmt);
   SelectObject(dc, of);
 }
+static float bk_sdf_rr(float x, float y, float cx, float cy, float hx, float hy, float r) {
+  float qx = fabsf(x - cx) - (hx - r);
+  float qy = fabsf(y - cy) - (hy - r);
+  float ax = qx > 0 ? qx : 0, ay = qy > 0 ? qy : 0;
+  float inside = qx > qy ? qx : qy;
+  if (inside > 0) inside = 0;
+  return sqrtf(ax * ax + ay * ay) + inside - r;
+}
+static void bk_glassify(BkSurf *s) {
+  unsigned int bg = bk_th_bg;
+  unsigned br0 = (bg >> 16) & 0xFFu, bg0 = (bg >> 8) & 0xFFu, bb0 = bg & 0xFFu;
+  int light = (br0 * 299 + bg0 * 587 + bb0 * 114) / 1000 > 140;
+  unsigned *px = (unsigned int *)s->bits;
+  float cx = s->w * 0.5f, cy = s->h * 0.5f;
+  for (int y = 0; y < s->h; y++) {
+    float t = s->h > 1 ? (float)y / (float)(s->h - 1) : 0.0f;
+    for (int x = 0; x < s->w; x++) {
+      float d = bk_sdf_rr((float)x, (float)y, cx, cy, cx - 0.5f, cy - 0.5f, 28.0f);
+      if (d > 0.0f) continue;
+      unsigned r = br0, g = bg0, b = bb0;
+      unsigned ga = (unsigned)((1.0f - t) * (1.0f - t) * (light ? 55.0f : 28.0f));
+      r = (r * (255 - ga) + 255 * ga) / 255; g = (g * (255 - ga) + 255 * ga) / 255; b = (b * (255 - ga) + 255 * ga) / 255;
+      unsigned sa = (unsigned)(t * t * 40.0f);
+      r = (r * (255 - sa)) / 255; g = (g * (255 - sa)) / 255; b = (b * (255 - sa)) / 255;
+      if (d > -1.7f) {
+        float ea = light ? 70.0f : 55.0f + (1.0f - t) * 95.0f;
+        unsigned er = light ? 0 : 255, eg = light ? 0 : 255, eb = light ? 0 : 255;
+        unsigned ea_i = (unsigned)ea;
+        r = (r * (255 - ea_i) + er * ea_i) / 255; g = (g * (255 - ea_i) + eg * ea_i) / 255; b = (b * (255 - ea_i) + eb * ea_i) / 255;
+      }
+      unsigned hash = (unsigned)(x * 374761393 + y * 668265263);
+      hash = (hash ^ (hash >> 13)) * 1274126177u;
+      if ((hash & 0xFFu) < 7u) {
+        int dv = (hash & 0x100u) ? 9 : -9;
+        int nr = (int)r + dv, ng = (int)g + dv, nb = (int)b + dv;
+        r = (unsigned)(nr < 0 ? 0 : nr > 255 ? 255 : nr);
+        g = (unsigned)(ng < 0 ? 0 : ng > 255 ? 255 : ng);
+        b = (unsigned)(nb < 0 ? 0 : nb > 255 ? 255 : nb);
+      }
+      px[y * s->w + x] = (222u << 24) | (r << 16) | (g << 8) | b;
+    }
+  }
+}
+static void bk_rect_gloss(BkSurf *s, int x0, int y0, int x1, int y1, float rad) {
+  unsigned *px = (unsigned int *)s->bits;
+  float cx = (x0 + x1) * 0.5f, cy = (y0 + y1) * 0.5f, hx = (x1 - x0) * 0.5f - 0.5f, hy = (y1 - y0) * 0.5f - 0.5f;
+  int hgt = y1 - y0;
+  for (int y = y0; y < y1; y++) {
+    if (y < 0 || y >= s->h) continue;
+    float t = hgt > 1 ? (float)(y - y0) / (float)(hgt - 1) : 0.0f;
+    for (int x = x0; x < x1; x++) {
+      if (x < 0 || x >= s->w) continue;
+      float d = bk_sdf_rr((float)x, (float)y, cx, cy, hx, hy, rad);
+      if (d > 0.0f) continue;
+      unsigned v = px[y * s->w + x];
+      unsigned a = (v >> 24) & 0xFFu;
+      if (!a) continue;
+      unsigned r = (v >> 16) & 0xFFu, g = (v >> 8) & 0xFFu, b = v & 0xFFu;
+      unsigned ga = (unsigned)((1.0f - t) * (1.0f - t) * 30.0f);
+      r = (r * (255 - ga) + 255 * ga) / 255; g = (g * (255 - ga) + 255 * ga) / 255; b = (b * (255 - ga) + 255 * ga) / 255;
+      unsigned sa = (unsigned)(t * t * 20.0f);
+      r = (r * (255 - sa)) / 255; g = (g * (255 - sa)) / 255; b = (b * (255 - sa)) / 255;
+      if (d > -1.6f) {
+        unsigned ea = 55;
+        r = (r * (255 - ea) + 255 * ea) / 255; g = (g * (255 - ea) + 255 * ea) / 255; b = (b * (255 - ea) + 255 * ea) / 255;
+      }
+      px[y * s->w + x] = (a << 24) | (r << 16) | (g << 8) | b;
+    }
+  }
+}
+static void bk_fill_rr(HDC dc, int x0, int y0, int x1, int y1, int rad, unsigned int argb) {
+  HBRUSH br = CreateSolidBrush(bk_rgb_of(argb));
+  HPEN pen = CreatePen(PS_NULL, 0, 0);
+  HGDIOBJ ob = SelectObject(dc, br); HGDIOBJ op = SelectObject(dc, pen);
+  RoundRect(dc, x0, y0, x1, y1, rad * 2, rad * 2);
+  SelectObject(dc, op); SelectObject(dc, ob); DeleteObject(pen); DeleteObject(br);
+}
+static HFONT bk_font_face(const wchar_t *face, int size, int weight) {
+  return CreateFontW(size, 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, face);
+}
+static void bk_text_spaced(HDC dc, const wchar_t *txt, int x, int y, unsigned int argb, HFONT font, int spacing) {
+  HGDIOBJ of = SelectObject(dc, font);
+  SetTextColor(dc, bk_rgb_of(argb));
+  int n = lstrlenW(txt);
+  if (n > 48) n = 48;
+  INT dx[48];
+  for (int i = 0; i < n; i++) {
+    wchar_t ch[2]; ch[0] = txt[i]; ch[1] = 0;
+    SIZE sz; sz.cx = 8; sz.cy = 0;
+    GetTextExtentPoint32W(dc, ch, 1, &sz);
+    dx[i] = sz.cx + spacing;
+  }
+  ExtTextOutW(dc, x, y, 0, NULL, txt, n, dx);
+  SelectObject(dc, of);
+}
+static void bk_initials(const wchar_t *name, wchar_t *out) {
+  out[0] = 0; out[1] = 0;
+  int j = 0;
+  for (int i = 0; name[i] && j < 2; i++) {
+    wchar_t c = name[i];
+    if (c == L' ') continue;
+    if (c >= L'a' && c <= L'z') c = (wchar_t)(c - L'a' + L'A');
+    out[j++] = c;
+    if (j == 1) { const wchar_t *sp = wcschr(name, L' '); if (sp && sp[1]) { wchar_t c2 = sp[1]; if (c2 >= L'a' && c2 <= L'z') c2 = (wchar_t)(c2 - L'a' + L'A'); out[j++] = c2; } }
+  }
+  if (!out[0]) out[0] = L'?';
+}
+static void bk_draw_tile(BkSurf *s, int x, int y, int sz, const wchar_t *name, int selected) {
+  wchar_t ini[3]; bk_initials(name, ini);
+  unsigned int tile = bk_blend_argb_over(selected ? 0xFFFFFFFFu : 0xFF8A8A92u, bk_th_bg, selected ? 64u : 42u);
+  bk_fill_rr(s->dc, x, y, x + sz, y + sz, 9, tile);
+  bk_rect_gloss(s, x, y, x + sz, y + sz, 9.0f);
+  HFONT f = bk_font_face(L"Bahnschrift", -13, FW_SEMIBOLD);
+  RECT rc = {x, y - 1, x + sz, y + sz};
+  bk_draw_text(s->dc, ini, &rc, selected ? 0xFFFFFFFFu : bk_blend_argb_over(bk_th_fg, bk_th_bg, 200u), f, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+  if (f) DeleteObject(f);
+}
 void bk_osd_menu(int selected) {
   bk_osd_ensure();
   int total = bk_total_count();
   int rows = total > 0 ? total : 1;
-  int w = 340;
-  int top_pad = 8, title_h = 22, row_h = 36, bot_pad = 8;
+  int w = 360;
+  int top_pad = 10, title_h = 30, row_h = 42, bot_pad = 14;
   int h = top_pad + title_h + rows * row_h + bot_pad;
   BkSurf s; if (!bk_surf_begin(&s, w, h)) return;
   bk_surf_fill_rounded(s.dc, w, h, bk_th_bg);
-  HFONT f_title = bk_font(-13, 1);
-  HFONT f_row = bk_font(-15, 0);
-  HFONT f_rowb = bk_font(-15, 1);
-  RECT tr = {12, top_pad, w-12, top_pad+title_h};
-  bk_draw_text(s.dc, L"BloodKnob", &tr, bk_th_fg, f_title, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX);
+  bk_glassify(&s);
   int sel = total > 0 ? selected : 0;
   if (sel < 0) sel = 0; if (total > 0 && sel >= total) sel = total - 1;
+  bk_fill_rr(s.dc, 14, top_pad + 2, 14 + 22, top_pad + 24, 6, bk_th_accent);
+  bk_rect_gloss(&s, 14, top_pad + 2, 36, top_pad + 24, 6.0f);
+  HFONT f_logo = bk_font_face(L"Bahnschrift", -14, FW_BOLD);
+  RECT lr = {14, top_pad + 1, 36, top_pad + 25};
+  bk_draw_text(s.dc, L"B", &lr, 0xFFFFFFFFu, f_logo, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+  if (f_logo) DeleteObject(f_logo);
+  HFONT f_word = bk_font_face(L"Bahnschrift", -15, FW_SEMIBOLD);
+  bk_text_spaced(s.dc, L"BLOODKNOB", 44, top_pad + 6, bk_th_fg, f_word, 3);
+  if (f_word) DeleteObject(f_word);
+  wchar_t cbuf[32];
+  if (total > 0) wsprintfW(cbuf, L"%d APPS", total); else lstrcpyW(cbuf, L"0 APPS");
+  HFONT f_mono = bk_font_face(L"Consolas", -11, FW_NORMAL);
+  RECT cr = {w - 110, top_pad, w - 14, top_pad + title_h};
+  bk_draw_text(s.dc, cbuf, &cr, bk_blend_argb_over(bk_th_fg, bk_th_bg, 150u), f_mono, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX);
+  HFONT f_row = bk_font_face(L"Segoe UI Variable Text", -15, FW_NORMAL);
+  HFONT f_rowb = bk_font_face(L"Segoe UI Variable Text", -15, FW_SEMIBOLD);
+  HFONT f_pct = bk_font_face(L"Consolas", -13, FW_NORMAL);
+  HFONT f_pctb = bk_font_face(L"Consolas", -13, FW_BOLD);
   for (int i = 0; i < rows; i++) {
     int y = top_pad + title_h + i * row_h;
-    if (total > 0 && i == sel) {
-      HBRUSH br = CreateSolidBrush(bk_rgb_of(bk_th_sel)); HPEN pen = CreatePen(PS_NULL,0,0);
-      HGDIOBJ ob = SelectObject(s.dc, br); HGDIOBJ op = SelectObject(s.dc, pen);
-      RoundRect(s.dc, 6, y+2, w-6, y+row_h-2, 10, 10);
-      SelectObject(s.dc, op); SelectObject(s.dc, ob); DeleteObject(pen); DeleteObject(br);
-    }
+    int is_sel = total > 0 && i == sel;
     const wchar_t *name = L"Sin sesiones de audio";
     wchar_t nbuf[256];
-    if (total > 0) { int m,a; if (bk_resolve(i,&m,&a)) { name = m ? L"Master" : (nbuf[0]=0, wcsncpy_s(nbuf,256,bk_sess[a].name,_TRUNCATE), bk_capitalize(nbuf), nbuf); } }
-    RECT nr = {16, y, w-92, y+row_h};
-    bk_draw_text(s.dc, name, &nr, bk_th_fg, (total>0 && i==sel) ? f_rowb : f_row, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX);
-    wchar_t vbuf[32];
-    if (total == 0) vbuf[0]=0;
-    else if (bk_audio_mute(i) == 1) lstrcpyW(vbuf, L"Mute");
-    else { int v = bk_audio_volume(i); if (v < 0) lstrcpyW(vbuf, L"--"); else wsprintfW(vbuf, L"%d%%", v/10); }
-    if (vbuf[0]) { RECT vr = {w-92, y, w-16, y+row_h}; bk_draw_text(s.dc, vbuf, &vr, bk_th_fg, f_row, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_END_ELLIPSIS | DT_NOPREFIX); }
+    int muted = 0, vol = -1;
+    if (total > 0) {
+      int m, a;
+      if (bk_resolve(i, &m, &a)) { name = m ? L"Master" : (nbuf[0] = 0, wcsncpy_s(nbuf, 256, bk_sess[a].name, _TRUNCATE), bk_capitalize(nbuf), nbuf); }
+      muted = bk_audio_mute(i) == 1;
+      vol = bk_audio_volume(i);
+    }
+    if (is_sel) {
+      bk_fill_rr(s.dc, 8, y + 2, w - 8, y + row_h - 2, 20, bk_th_accent);
+      bk_rect_gloss(&s, 8, y + 2, w - 8, y + row_h - 2, 20.0f);
+    }
+    bk_draw_tile(&s, 18, y + 7, 28, name, is_sel);
+    unsigned int name_col = bk_th_fg;
+    if (muted && !is_sel) name_col = bk_blend_argb_over(bk_th_fg, bk_th_bg, 140u);
+    RECT nr = {56, y, w - 108, y + row_h};
+    bk_draw_text(s.dc, name, &nr, name_col, is_sel ? f_rowb : f_row, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX);
+    wchar_t vbuf[16];
+    unsigned int pct_col;
+    if (total == 0) { vbuf[0] = 0; pct_col = bk_th_fg; }
+    else if (muted) { lstrcpyW(vbuf, L"MUTE"); pct_col = is_sel ? 0xFFFFFFFFu : bk_th_accent; }
+    else { if (vol < 0) lstrcpyW(vbuf, L"--"); else wsprintfW(vbuf, L"%d%%", vol / 10); pct_col = is_sel ? 0xFFFFFFFFu : bk_blend_argb_over(bk_th_fg, bk_th_bg, 190u); }
+    if (vbuf[0]) { RECT vr = {w - 108, y, w - 16, y + row_h}; bk_draw_text(s.dc, vbuf, &vr, pct_col, is_sel ? f_pctb : f_pct, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX); }
   }
-  if (f_title) DeleteObject(f_title); if (f_row) DeleteObject(f_row); if (f_rowb) DeleteObject(f_rowb);
+  if (f_mono) DeleteObject(f_mono);
+  if (f_row) DeleteObject(f_row); if (f_rowb) DeleteObject(f_rowb);
+  if (f_pct) DeleteObject(f_pct); if (f_pctb) DeleteObject(f_pctb);
   bk_surf_present(&s);
   bk_surf_end(&s);
 }
 void bk_osd_volume(const char *titleUtf8, int permille, int muted) {
   bk_osd_ensure();
-  int w = 340, h = 84;
-  wchar_t title[256]; title[0]=0;
+  int w = 360, h = 100;
+  wchar_t title[256]; title[0] = 0;
   if (titleUtf8 && titleUtf8[0]) { int need = MultiByteToWideChar(CP_UTF8, 0, titleUtf8, -1, NULL, 0); if (need > 1) MultiByteToWideChar(CP_UTF8, 0, titleUtf8, -1, title, need < 256 ? need : 256); }
+  if (!title[0]) lstrcpyW(title, L"BloodKnob");
   int vol = bk_clamp_in(permille);
   BkSurf s; if (!bk_surf_begin(&s, w, h)) return;
   bk_surf_fill_rounded(s.dc, w, h, bk_th_bg);
-  HFONT f_title = bk_font(-15, 1);
-  HFONT f_pct = bk_font(-15, 0);
-  RECT tr = {12, 10, w-100, 34};
-  bk_draw_text(s.dc, title[0]?title:L"BloodKnob", &tr, bk_th_fg, f_title, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX);
+  bk_glassify(&s);
+  bk_draw_tile(&s, 16, 14, 32, title, 0);
+  HFONT f_title = bk_font_face(L"Segoe UI Variable Text", -16, FW_SEMIBOLD);
+  HFONT f_pct = bk_font_face(L"Consolas", -19, FW_BOLD);
+  HFONT f_cap = bk_font_face(L"Consolas", -10, FW_NORMAL);
+  RECT tr = {58, 10, w - 118, 36};
+  bk_draw_text(s.dc, title, &tr, bk_th_fg, f_title, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX);
+  { RECT capr = {59, 38, w - 16, 54}; bk_draw_text(s.dc, muted ? L"S I L E N C I A D O" : L"V O L U M E N", &capr, bk_blend_argb_over(bk_th_fg, bk_th_bg, muted ? 210u : 140u), f_cap, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX); }
   wchar_t vbuf[32];
-  if (muted) lstrcpyW(vbuf, L"Mute"); else wsprintfW(vbuf, L"%d%%", vol/10);
-  RECT vr = {w-100, 10, w-12, 34};
-  bk_draw_text(s.dc, vbuf, &vr, bk_th_fg, f_pct, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_END_ELLIPSIS | DT_NOPREFIX);
-  int bx=12, by=48, bw=w-24, bh=10;
-  unsigned int bgbar = bk_blend_argb_over(bk_th_fg, bk_th_bg, 64);
-  HBRUSH br_bg = CreateSolidBrush(bk_rgb_of(bgbar)); HPEN pen = CreatePen(PS_NULL,0,0);
-  HGDIOBJ ob = SelectObject(s.dc, br_bg); HGDIOBJ op = SelectObject(s.dc, pen);
-  RoundRect(s.dc, bx, by, bx+bw, by+bh, 8, 8);
-  SelectObject(s.dc, op); SelectObject(s.dc, ob); DeleteObject(br_bg);
+  if (muted) lstrcpyW(vbuf, L"MUTE"); else wsprintfW(vbuf, L"%d%%", vol / 10);
+  RECT vr = {w - 118, 10, w - 16, 54};
+  bk_draw_text(s.dc, vbuf, &vr, muted ? bk_th_accent : bk_th_fg, f_pct, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX);
+  int bx = 16, by = 66, bw = w - 32, bh = 12;
+  unsigned int bgbar = bk_blend_argb_over(bk_th_fg, bk_th_bg, 46);
+  bk_fill_rr(s.dc, bx, by, bx + bw, by + bh, 6, bgbar);
   int fillw = (bw * vol) / 1000;
-  if (fillw > 4) {
-    HBRUSH br = CreateSolidBrush(bk_rgb_of(muted ? bk_th_fg : bk_th_accent));
-    ob = SelectObject(s.dc, br); op = SelectObject(s.dc, pen);
-    RoundRect(s.dc, bx, by, bx+fillw, by+bh, 8, 8);
-    SelectObject(s.dc, op); SelectObject(s.dc, ob); DeleteObject(br);
+  if (!muted && fillw >= 8) {
+    bk_fill_rr(s.dc, bx, by, bx + fillw, by + bh, 6, bk_th_accent);
+    bk_rect_gloss(&s, bx, by, bx + fillw, by + bh, 6.0f);
+    int cx = bx + fillw - 2, cy = by + bh / 2;
+    unsigned int *px = (unsigned int *)s.bits;
+    for (int yy = cy - 7; yy <= cy + 7; yy++) {
+      if (yy < 0 || yy >= s.h) continue;
+      for (int xx = cx - 7; xx <= cx + 7; xx++) {
+        if (xx < 0 || xx >= s.w) continue;
+        int dx = xx - cx, dy = yy - cy;
+        if (dx * dx + dy * dy > 49) continue;
+        unsigned v = px[yy * s.w + xx];
+        unsigned r = (v >> 16) & 0xFFu, g = (v >> 8) & 0xFFu, b = v & 0xFFu;
+        unsigned ga = (unsigned)(70 * (49 - (dx * dx + dy * dy)) / 49);
+        r = (r * (255 - ga) + 255 * ga) / 255; g = (g * (255 - ga) + 255 * ga) / 255; b = (b * (255 - ga) + 255 * ga) / 255;
+        px[yy * s.w + xx] = (0xFFu << 24) | (r << 16) | (g << 8) | b;
+      }
+    }
   }
-  DeleteObject(pen);
-  if (f_title) DeleteObject(f_title); if (f_pct) DeleteObject(f_pct);
+  if (f_title) DeleteObject(f_title); if (f_pct) DeleteObject(f_pct); if (f_cap) DeleteObject(f_cap);
   bk_surf_present(&s);
   bk_surf_end(&s);
 }
