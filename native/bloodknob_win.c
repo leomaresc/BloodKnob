@@ -178,7 +178,7 @@ int bk_autostart_set(int on) {
   return ok;
 }
 
-typedef struct { DWORD pid; wchar_t name[256]; ISimpleAudioVolume *vol; } BkSess;
+typedef struct { DWORD pid; wchar_t name[256]; wchar_t path[512]; HICON icon; ISimpleAudioVolume *vol; } BkSess;
 #define BK_MAX_SESS 256
 static BkSess bk_sess[BK_MAX_SESS];
 static int bk_sess_count;
@@ -191,7 +191,7 @@ static void bk_com_init(void) {
   bk_com_done = 1;
 }
 static void bk_release_snapshot(void) {
-  for (int i = 0; i < bk_sess_count; i++) { if (bk_sess[i].vol) { ISimpleAudioVolume_Release(bk_sess[i].vol); bk_sess[i].vol = NULL; } bk_sess[i].pid = 0; bk_sess[i].name[0] = 0; }
+  for (int i = 0; i < bk_sess_count; i++) { if (bk_sess[i].vol) { ISimpleAudioVolume_Release(bk_sess[i].vol); bk_sess[i].vol = NULL; } if (bk_sess[i].icon) { DestroyIcon(bk_sess[i].icon); bk_sess[i].icon = NULL; } bk_sess[i].pid = 0; bk_sess[i].name[0] = 0; bk_sess[i].path[0] = 0; }
   bk_sess_count = 0;
   if (bk_master_vol) { IAudioEndpointVolume_Release(bk_master_vol); bk_master_vol = NULL; }
 }
@@ -203,11 +203,12 @@ static int bk_resolve(int idx, int *is_master, int *app_idx) {
   return 0;
 }
 static void bk_capitalize(wchar_t *s) { if (s[0] >= L'a' && s[0] <= L'z') s[0] = (wchar_t)(s[0] - L'a' + L'A'); }
-static void bk_name_for_pid(DWORD pid, wchar_t *out, DWORD cap, const wchar_t *fallback) {
+static void bk_name_for_pid(DWORD pid, wchar_t *out, DWORD cap, const wchar_t *fallback, wchar_t *path_out, DWORD path_cap) {
   out[0] = 0;
   wchar_t path[1024]; DWORD sz = 1024;
   HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
   if (h) { if (QueryFullProcessImageNameW(h, 0, path, &sz)) path[sz] = 0; else path[0] = 0; CloseHandle(h); }
+  if (path_out && path_cap > 1) { wcsncpy_s(path_out, path_cap, path[0] ? path : L"", _TRUNCATE); }
   else path[0] = 0;
   const wchar_t *base = path;
   for (const wchar_t *p = path; *p; p++) if (*p == L'\\' || *p == L'/') base = p + 1;
@@ -248,7 +249,7 @@ int bk_audio_refresh(void) {
             IAudioSessionControl_GetDisplayName(sc, &disp);
             BkSess *s = &bk_sess[bk_sess_count];
             s->pid = pid; s->vol = vol;
-            bk_name_for_pid(pid, s->name, 256, disp);
+            bk_name_for_pid(pid, s->name, 256, disp, s->path, 512);
             if (disp) CoTaskMemFree(disp);
             bk_sess_count++;
             IAudioSessionControl2_Release(sc2);
@@ -325,7 +326,64 @@ int bk_audio_set_mute_pid(unsigned int pid, int mute) {
   return v && SUCCEEDED(ISimpleAudioVolume_SetMute(v, b, NULL)) ? 1 : 0;
 }
 
-static HWND bk_tray_hwnd;
+static HICON bk_app_icon(void) {
+  static HICON cached;
+  if (cached) return cached;
+  const int S = 32;
+  BITMAPINFO bi; memset(&bi, 0, sizeof(bi));
+  bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+  bi.bmiHeader.biWidth = S; bi.bmiHeader.biHeight = -S;
+  bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+  void *bits = NULL;
+  HBITMAP bmp = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+  if (!bmp || !bits) return NULL;
+  memset(bits, 0, (size_t)S * S * 4);
+  HDC dc = CreateCompatibleDC(NULL);
+  HGDIOBJ old = SelectObject(dc, bmp);
+  SetBkMode(dc, TRANSPARENT);
+  HBRUSH br = CreateSolidBrush(RGB(0xE8, 0x25, 0x3F));
+  HPEN pen = CreatePen(PS_NULL, 0, 0);
+  HGDIOBJ ob = SelectObject(dc, br); HGDIOBJ op = SelectObject(dc, pen);
+  RoundRect(dc, 1, 1, S - 1, S - 1, 9, 9);
+  SelectObject(dc, op); SelectObject(dc, ob);
+  DeleteObject(pen);
+  HBRUSH gloss = CreateSolidBrush(RGB(0xFF, 0x8A, 0x96));
+  HPEN pen2 = CreatePen(PS_NULL, 0, 0);
+  ob = SelectObject(dc, gloss); op = SelectObject(dc, pen2);
+  RoundRect(dc, 3, 2, S - 3, 13, 7, 7);
+  SelectObject(dc, op); SelectObject(dc, ob);
+  DeleteObject(pen2); DeleteObject(gloss); DeleteObject(br);
+  HFONT f = CreateFontW(-21, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Bahnschrift");
+  if (!f) f = CreateFontW(-21, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Arial Black");
+  HGDIOBJ of = SelectObject(dc, f);
+  SetTextColor(dc, RGB(255, 255, 255));
+  RECT tr = {0, 4, S, S - 1};
+  DrawTextW(dc, L"B", -1, &tr, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+  SelectObject(dc, of);
+  if (f) DeleteObject(f);
+  SelectObject(dc, old);
+  DeleteDC(dc);
+  unsigned int *px = (unsigned int *)bits;
+  for (int i = 0; i < S * S; i++) {
+    unsigned int v = px[i];
+    if (v) px[i] = 0xFF000000u | v;
+  }
+  ICONINFO ii; memset(&ii, 0, sizeof(ii));
+  ii.fIcon = TRUE; ii.hbmColor = bmp;
+  HBITMAP mask = CreateBitmap(S, S, 1, 1, NULL);
+  if (mask) {
+    HDC mdc = CreateCompatibleDC(NULL);
+    HGDIOBJ om = SelectObject(mdc, mask);
+    for (int yy = 0; yy < S; yy++) for (int xx = 0; xx < S; xx++) SetPixel(mdc, xx, yy, (px[yy * S + xx] & 0xFF000000u) ? RGB(0xFF,0xFF,0xFF) : RGB(0,0,0));
+    SelectObject(mdc, om);
+    DeleteDC(mdc);
+  }
+  ii.hbmMask = mask;
+  cached = CreateIconIndirect(&ii);
+  if (mask) DeleteObject(mask);
+  DeleteObject(bmp);
+  return cached;
+}static HWND bk_tray_hwnd;
 static HANDLE bk_tray_thread;
 static DWORD bk_tray_tid;
 #define BK_TRAY_MSG (WM_USER + 1)
@@ -374,6 +432,7 @@ static DWORD WINAPI bk_tray_thread_proc(LPVOID arg) {
   HICON icon = NULL;
   HMODULE hm = GetModuleHandleW(NULL);
   if (hm && FindResourceW(hm, MAKEINTRESOURCEW(1), MAKEINTRESOURCEW(3))) icon = LoadIconW(hm, MAKEINTRESOURCEW(1));
+  if (!icon) icon = bk_app_icon();
   if (!icon) icon = LoadIconW(NULL, MAKEINTRESOURCEW(32512));
   NOTIFYICONDATAW nid; memset(&nid, 0, sizeof(nid));
   nid.cbSize = sizeof(nid); nid.hWnd = hwnd; nid.uID = 1; nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP; nid.uCallbackMessage = BK_TRAY_MSG; nid.hIcon = icon;
@@ -403,6 +462,8 @@ void bk_tray_stop(void) {
 
 static unsigned int bk_th_bg = 0xE61C1C22u, bk_th_fg = 0xFFFFFFFFu, bk_th_accent = 0xFF4C8DFFu, bk_th_sel = 0x33FFFFFFu;
 void bk_osd_theme(unsigned int bg, unsigned int fg, unsigned int accent, unsigned int sel) { bk_th_bg=bg; bk_th_fg=fg; bk_th_accent=accent; bk_th_sel=sel; }
+static int bk_osd_pos = 0;
+void bk_osd_position(int pos) { bk_osd_pos = pos; }
 static HWND bk_osd_hwnd;
 static LRESULT CALLBACK bk_osd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) { (void)hwnd; (void)wParam; (void)lParam; if (msg == WM_DESTROY) return 0; return DefWindowProcW(hwnd, msg, wParam, lParam); }
 static HWND bk_osd_ensure(void) {
@@ -448,9 +509,17 @@ static void bk_surf_present(BkSurf *s) {
   HWND hwnd = bk_osd_ensure();
   if (hwnd) {
     RECT rc; memset(&rc, 0, sizeof(rc));
-    if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &rc, 0)) { rc.left = 0; rc.top = 0; rc.right = (LONG)GetSystemMetrics(SM_CXSCREEN); rc.bottom = (LONG)GetSystemMetrics(SM_CYSCREEN); }
+    HWND fg = GetForegroundWindow();
+    POINT curpt; curpt.x = 0; curpt.y = 0; GetCursorPos(&curpt);
+    HMONITOR hm = fg ? MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) : MonitorFromPoint(curpt, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi; memset(&mi, 0, sizeof(mi)); mi.cbSize = sizeof(mi);
+    if (hm && GetMonitorInfoW(hm, &mi)) rc = mi.rcWork;
+    else if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &rc, 0)) { rc.left = 0; rc.top = 0; rc.right = (LONG)GetSystemMetrics(SM_CXSCREEN); rc.bottom = (LONG)GetSystemMetrics(SM_CYSCREEN); }
     int x = rc.left + ((rc.right - rc.left) - s->w) / 2;
     int y = rc.bottom - s->h - 12;
+    if (bk_osd_pos == 1) { x = rc.left + 12; }
+    else if (bk_osd_pos == 2) { x = rc.right - s->w - 12; }
+    else if (bk_osd_pos == 3) { y = rc.top + 12; }
     POINT dst; dst.x = x; dst.y = y; SIZE sz; sz.cx = s->w; sz.cy = s->h; POINT src; src.x = 0; src.y = 0;
     BLENDFUNCTION bf; bf.BlendOp = AC_SRC_OVER; bf.BlendFlags = 0; bf.SourceConstantAlpha = 255; bf.AlphaFormat = AC_SRC_ALPHA;
     UpdateLayeredWindow(hwnd, NULL, &dst, &sz, s->dc, &src, 0, &bf, ULW_ALPHA);
@@ -524,6 +593,7 @@ static void bk_rect_gloss(BkSurf *s, int x0, int y0, int x1, int y1, float rad) 
       if (d > 0.0f) continue;
       unsigned v = px[y * s->w + x];
       unsigned a = (v >> 24) & 0xFFu;
+      if (!a && v) a = 255;
       if (!a) continue;
       unsigned r = (v >> 16) & 0xFFu, g = (v >> 8) & 0xFFu, b = v & 0xFFu;
       unsigned ga = (unsigned)((1.0f - t) * (1.0f - t) * 30.0f);
@@ -575,11 +645,20 @@ static void bk_initials(const wchar_t *name, wchar_t *out) {
   }
   if (!out[0]) out[0] = L'?';
 }
-static void bk_draw_tile(BkSurf *s, int x, int y, int sz, const wchar_t *name, int selected) {
+static HICON bk_icon_for_idx(int idx, int is_master) {
+  if (is_master || idx < 0 || idx >= bk_sess_count) return NULL;
+  BkSess *s = &bk_sess[idx];
+  if (s->icon) return s->icon;
+  if (!s->path[0]) return NULL;
+  UINT n = ExtractIconExW(s->path, 0, &s->icon, NULL, 1);
+  if (n == 0) s->icon = NULL;
+  return s->icon;
+}static void bk_draw_tile(BkSurf *s, int x, int y, int sz, const wchar_t *name, int selected, HICON icon) {
   wchar_t ini[3]; bk_initials(name, ini);
   unsigned int tile = bk_blend_argb_over(selected ? 0xFFFFFFFFu : 0xFF8A8A92u, bk_th_bg, selected ? 64u : 42u);
   bk_fill_rr(s->dc, x, y, x + sz, y + sz, 9, tile);
   bk_rect_gloss(s, x, y, x + sz, y + sz, 9.0f);
+  if (icon) { DrawIconEx(s->dc, x + 3, y + 3, icon, sz - 6, sz - 6, 0, NULL, DI_NORMAL); return; }
   HFONT f = bk_font_face(L"Bahnschrift", -13, FW_SEMIBOLD);
   RECT rc = {x, y - 1, x + sz, y + sz};
   bk_draw_text(s->dc, ini, &rc, selected ? 0xFFFFFFFFu : bk_blend_argb_over(bk_th_fg, bk_th_bg, 200u), f, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
@@ -620,10 +699,11 @@ void bk_osd_menu(int selected) {
     int is_sel = total > 0 && i == sel;
     const wchar_t *name = L"Sin sesiones de audio";
     wchar_t nbuf[256];
-    int muted = 0, vol = -1;
+    int muted = 0, vol = -1; HICON tile_icon = NULL;
     if (total > 0) {
       int m, a;
       if (bk_resolve(i, &m, &a)) { name = m ? L"Master" : (nbuf[0] = 0, wcsncpy_s(nbuf, 256, bk_sess[a].name, _TRUNCATE), bk_capitalize(nbuf), nbuf); }
+      { int mm, aa; if (bk_resolve(i, &mm, &aa)) tile_icon = bk_icon_for_idx(aa, mm); }
       muted = bk_audio_mute(i) == 1;
       vol = bk_audio_volume(i);
     }
@@ -631,7 +711,7 @@ void bk_osd_menu(int selected) {
       bk_fill_rr(s.dc, 8, y + 2, w - 8, y + row_h - 2, 20, bk_th_accent);
       bk_rect_gloss(&s, 8, y + 2, w - 8, y + row_h - 2, 20.0f);
     }
-    bk_draw_tile(&s, 18, y + 7, 28, name, is_sel);
+    bk_draw_tile(&s, 18, y + 7, 28, name, is_sel, tile_icon);
     unsigned int name_col = bk_th_fg;
     if (muted && !is_sel) name_col = bk_blend_argb_over(bk_th_fg, bk_th_bg, 140u);
     RECT nr = {56, y, w - 108, y + row_h};
@@ -659,7 +739,7 @@ void bk_osd_volume(const char *titleUtf8, int permille, int muted) {
   BkSurf s; if (!bk_surf_begin(&s, w, h)) return;
   bk_surf_fill_rounded(s.dc, w, h, bk_th_bg);
   bk_glassify(&s);
-  bk_draw_tile(&s, 16, 14, 32, title, 0);
+  bk_draw_tile(&s, 16, 14, 32, title, 0, NULL);
   HFONT f_title = bk_font_face(L"Segoe UI Variable Text", -16, FW_SEMIBOLD);
   HFONT f_pct = bk_font_face(L"Consolas", -19, FW_BOLD);
   HFONT f_cap = bk_font_face(L"Consolas", -10, FW_NORMAL);

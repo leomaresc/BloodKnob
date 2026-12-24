@@ -1,6 +1,6 @@
 ; BloodKnob Inno Setup script (per-user, no admin).
 #define MyAppName "BloodKnob"
-#define MyAppVersion "0.1.1"
+#define MyAppVersion "0.2.0"
 [Setup]
 AppId={{7B8E2E10-4C6A-4E5B-9A21-BLOODKNOB01}
 AppName={#MyAppName}
@@ -26,11 +26,12 @@ Name: "autostart"; Description: "Iniciar BloodKnob con Windows"; GroupDescriptio
 [Files]
 Source: "..\dist\BloodKnob.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\themes\*.json"; DestDir: "{userappdata}\BloodKnob\themes"; Flags: ignoreversion
+Source: "..\assets\bloodknob.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\BloodKnob"; Filename: "{app}\BloodKnob.exe"
+Name: "{group}\BloodKnob"; Filename: "{app}\BloodKnob.exe"; IconFilename: "{app}\bloodknob.ico"
 Name: "{group}\Configuracion de BloodKnob"; Filename: "{app}\BloodKnob.exe"; Parameters: "--config"
-Name: "{autodesktop}\BloodKnob"; Filename: "{app}\BloodKnob.exe"
+Name: "{autodesktop}\BloodKnob"; Filename: "{app}\BloodKnob.exe"; IconFilename: "{app}\bloodknob.ico"
 
 [Run]
 Filename: "{app}\BloodKnob.exe"; Description: "Iniciar BloodKnob ahora"; Flags: nowait postinstall skipifsilent; Tasks: autostart

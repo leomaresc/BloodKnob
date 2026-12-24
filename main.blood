@@ -29,6 +29,7 @@ extern service Bk {
     fn osd_menu(selected: i32) = "bk_osd_menu"
     fn osd_volume(title: std.ffi.CStr, permille: i32, muted: i32) = "bk_osd_volume"
     fn osd_hide() = "bk_osd_hide"
+    fn osd_position(pos: i32) = "bk_osd_position"
 }
 
 const EV_UP: u64 = 1
@@ -41,6 +42,7 @@ const M_IDLE: u64 = 0
 const M_MENU: u64 = 1
 const M_CONTROL: u64 = 2
 const THEMES: [str; 3] = ["blood", "graphite", "paper"]
+const POSITIONS: [str; 4] = ["bottom-center", "bottom-left", "bottom-right", "top-center"]
 
 /// Default BloodLang palette: near-black paper, warm off-white ink, blood red accent.
 const BLOOD_THEME_TEXT: str = "{\"bg\":\"#F2090909\",\"fg\":\"#E3E1DD\",\"accent\":\"#FFFF4258\",\"selected\":\"#33FF4258\"}"
@@ -56,6 +58,7 @@ pub struct Config {
     pub double_tap_ms: u64 = 350
     pub osd_idle_ms: u64 = 3000
     pub theme: str = "blood"
+    pub osd_pos: str = "bottom-center"
     pub last_pid: u32 = 0u32
 }
 
@@ -181,6 +184,7 @@ pub fn parse_config_text(text: str) -> Config {
     cfg.double_tap_ms = find_num(text, "doubleTapMs", 350)
     cfg.osd_idle_ms = find_num(text, "osdIdleMs", 3000)
     cfg.theme = find_str(text, "theme", "blood")
+    cfg.osd_pos = find_str(text, "osdPos", "bottom-center")
     cfg.last_pid = find_num(text, "lastPid", 0).to_u32()
     cfg
 }
@@ -197,6 +201,7 @@ fn config_to_json(cfg: Config) -> str {
     b.push_str("  \"doubleTapMs\": ${cfg.double_tap_ms},\n")
     b.push_str("  \"osdIdleMs\": ${cfg.osd_idle_ms},\n")
     b.push_str("  \"theme\": \"${cfg.theme}\",\n")
+    b.push_str("  \"osdPos\": \"${cfg.osd_pos}\",\n")
     b.push_str("  \"lastPid\": ${cfg.last_pid}\n")
     b.push_str("}\n")
     try { b.to_str()? } catch { std.Malformed { .. } => "" }
@@ -390,11 +395,16 @@ priv fn remaining_ms(deadline: u64, now: u64) -> i64 {
     if deadline <= now { 0 } else { (deadline - now).to_i64() }
 }
 
+priv fn pos_code(p: str) -> i32 {
+    if p == "bottom-left" { 1 } else if p == "bottom-right" { 2 } else if p == "top-center" { 3 } else { 0 }
+}
+
 fn run_service() -> u8 needs { Bk, std.mem.Arena, std.sys.Env, std.sys.Fs } {
     if Bk.single_instance() == 0 { return 0 }
     let cfg = load_config()
     let theme = load_theme(cfg)
     Bk.osd_theme(theme.bg, theme.fg, theme.accent, theme.sel)
+    Bk.osd_position(pos_code(cfg.osd_pos))
     Bk.hook_start(cfg.vk_up.to_i64().to_i32(), cfg.vk_down.to_i64().to_i32(), cfg.vk_press.to_i64().to_i32())
     Bk.tray_start()
     let s = Svc {}
@@ -476,7 +486,7 @@ fn run_service() -> u8 needs { Bk, std.mem.Arena, std.sys.Env, std.sys.Fs } {
     0
 }
 
-@derive(Copy, Eq) pub enum CfgMsg { ToggleAuto, StepMinus, StepPlus, MenuMinus, MenuPlus, LongMinus, LongPlus, DoubleMinus, DoublePlus, ThemeNext, SaveRestart, Close }
+@derive(Copy, Eq) pub enum CfgMsg { ToggleAuto, StepMinus, StepPlus, MenuMinus, MenuPlus, LongMinus, LongPlus, DoubleMinus, DoublePlus, ThemeNext, PosNext, SaveRestart, Close }
 
 @derive(Copy)
 pub struct CfgState {
@@ -486,6 +496,7 @@ pub struct CfgState {
     long_ms: u64 = 1500
     double_ms: u64 = 350
     theme_idx: u64 = 0
+    pos_idx: u64 = 0
 }
 
 fn cfg_draw(s: CfgState, mut v: ui.View<CfgMsg>) {
@@ -533,6 +544,11 @@ fn cfg_draw(s: CfgState, mut v: ui.View<CfgMsg>) {
                 v.space()
                 v.button("themen", THEMES[s.theme_idx], .ThemeNext)
             }
+            v.row("pos", ui.Box { align: .Center }) { mut v =>
+                v.text("posl", "Posicion del OSD", muted)
+                v.space()
+                v.button("posn", POSITIONS[s.pos_idx], .PosNext)
+            }
         }
         v.row("actions", ui.Box { align: .Center }) { mut v =>
             v.space()
@@ -555,6 +571,7 @@ fn cfg_on(mut s: CfgState, move msg: CfgMsg, mut cmds: ui.Cmds<CfgMsg>) needs { 
         .DoubleMinus => { if s.double_ms > 150 { s.double_ms -= 50 } }
         .DoublePlus => { if s.double_ms < 800 { s.double_ms += 50 } }
         .ThemeNext => { s.theme_idx = (s.theme_idx + 1) % 3 }
+        .PosNext => { s.pos_idx = (s.pos_idx + 1) % 4 }
         .SaveRestart => {
             let cfg = load_config()
             cfg.step_permille = s.step_pct * 10
@@ -562,6 +579,7 @@ fn cfg_on(mut s: CfgState, move msg: CfgMsg, mut cmds: ui.Cmds<CfgMsg>) needs { 
             cfg.long_press_ms = s.long_ms
             cfg.double_tap_ms = s.double_ms
             cfg.theme = THEMES[s.theme_idx].clone()
+            cfg.osd_pos = POSITIONS[s.pos_idx].clone()
             save_config(cfg)
             Bk.relaunch_self()
             cmds.quit()
@@ -582,6 +600,7 @@ fn run_config_ui() -> u8 needs { Bk, std.sys.Env, std.sys.Fs, ui.WindowHost } {
     st.double_ms = cfg.double_tap_ms
     if cfg.theme == "graphite" { st.theme_idx = 1 }
     if cfg.theme == "paper" { st.theme_idx = 2 }
+    st.pos_idx = pos_code(cfg.osd_pos).to_u64()
     ui.app.run("BloodKnob - Configuracion", 460.0, 520.0, st, cfg_draw, cfg_on)
 }
 
