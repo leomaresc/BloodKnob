@@ -1,0 +1,632 @@
+/// BloodKnob: per-app volume control with a keyboard knob (Windows).
+/// Logic and UI in Blood; Win32/WASAPI/tray/overlay in the C shim (native/bloodknob_win.c).
+namespace bloodknob
+
+/// Flat C ABI of the Win32 shim. All calls are cheap and non-blocking except wait_event.
+extern service Bk {
+    fn single_instance() -> i32 = "bk_single_instance"
+    fn hook_start(vk_up: i32, vk_down: i32, vk_press: i32) = "bk_hook_start"
+    fn hook_alive() -> i32 = "bk_hook_alive"
+    fn hook_stop() = "bk_hook_stop"
+    fn wait_event(timeout_ms: i32) -> i32 = "bk_wait_event"
+    fn next_event_packed() -> u64 = "bk_next_event_packed"
+    fn tick_ms() -> u64 = "bk_tick_ms"
+    fn audio_refresh() -> i32 = "bk_audio_refresh"
+    fn audio_pid(idx: i32) -> i32 = "bk_audio_pid"
+    fn audio_volume(idx: i32) -> i32 = "bk_audio_volume"
+    fn audio_mute(idx: i32) -> i32 = "bk_audio_mute"
+    fn audio_name(idx: i32, mut buf: [u8]) -> i32 = "bk_audio_name"
+    fn audio_find_pid(pid: u32) -> i32 = "bk_audio_find_pid"
+    fn audio_set_volume_pid(pid: u32, permille: i32) -> i32 = "bk_audio_set_volume_pid"
+    fn audio_set_mute_pid(pid: u32, mute: i32) -> i32 = "bk_audio_set_mute_pid"
+    fn tray_start() = "bk_tray_start"
+    fn tray_stop() = "bk_tray_stop"
+    fn open_config() = "bk_open_config"
+    fn relaunch_self() = "bk_relaunch_self"
+    fn autostart_get() -> i32 = "bk_autostart_get"
+    fn autostart_set(on: i32) -> i32 = "bk_autostart_set"
+    fn osd_theme(bg: u32, fg: u32, accent: u32, sel: u32) = "bk_osd_theme"
+    fn osd_menu(selected: i32) = "bk_osd_menu"
+    fn osd_volume(title: std.ffi.CStr, permille: i32, muted: i32) = "bk_osd_volume"
+    fn osd_hide() = "bk_osd_hide"
+}
+
+const EV_UP: u64 = 1
+const EV_DOWN: u64 = 2
+const EV_PRESS_DOWN: u64 = 3
+const EV_PRESS_UP: u64 = 4
+const EV_TRAY_EXIT: u64 = 101
+const EV_TRAY_RESTART: u64 = 102
+const M_IDLE: u64 = 0
+const M_MENU: u64 = 1
+const M_CONTROL: u64 = 2
+const THEMES: [str; 3] = ["blood", "graphite", "paper"]
+
+/// Default BloodLang palette: near-black paper, warm off-white ink, blood red accent.
+const BLOOD_THEME_TEXT: str = "{\"bg\":\"#F2090909\",\"fg\":\"#E3E1DD\",\"accent\":\"#FFFF4258\",\"selected\":\"#33FF4258\"}"
+
+@derive(Eq)
+pub struct Config {
+    pub vk_up: u32 = 175u32
+    pub vk_down: u32 = 174u32
+    pub vk_press: u32 = 173u32
+    pub step_permille: u64 = 20
+    pub menu_idle_ms: u64 = 3000
+    pub long_press_ms: u64 = 1500
+    pub double_tap_ms: u64 = 350
+    pub osd_idle_ms: u64 = 3000
+    pub theme: str = "blood"
+    pub last_pid: u32 = 0u32
+}
+
+@derive(Copy, Eq)
+pub struct ThemeColors {
+    pub bg: u32 = 0u32
+    pub fg: u32 = 0u32
+    pub accent: u32 = 0u32
+    pub sel: u32 = 0u32
+}
+
+@derive(Eq)
+struct Svc {
+    mode: u64 = 0
+    selected: u64 = 0
+    target_pid: u32 = 0u32
+    press_tick: u64 = 0
+    has_press: bool = false
+    long_fired: bool = false
+    pending_tap: u64 = 0
+    last_activity: u64 = 0
+    osd_shown: bool = false
+}
+
+pub fn clamp_permille(v: i64) -> i64 {
+    if v < 0 { 0 } else if v > 1000 { 1000 } else { v }
+}
+
+pub fn wrap_next(idx: u64, count: u64) -> u64 {
+    if count == 0 { 0 } else { (idx + 1) % count }
+}
+
+pub fn wrap_prev(idx: u64, count: u64) -> u64 {
+    if count == 0 { 0 } else if idx == 0 { count - 1 } else { idx - 1 }
+}
+
+pub fn is_long_press(duration_ms: u64, threshold_ms: u64) -> bool {
+    duration_ms >= threshold_ms
+}
+
+priv fn hex_val(b: u8) -> u64 {
+    if b >= 48u8 && b <= 57u8 { (b - 48u8).to_u64() }
+    else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_u64() }
+    else if b >= 65u8 && b <= 70u8 { (b - 55u8).to_u64() }
+    else { 0 }
+}
+
+priv fn find_sub(s: str, pat: str, from: u64) -> i64 {
+    if pat.len() == 0 || s.len() < pat.len() { return -1 }
+    let last = s.len() - pat.len()
+    let i = from
+    while i <= last {
+        if s[i..i + pat.len()] == pat { return i.to_i64() }
+        i += 1
+    }
+    -1
+}
+
+priv fn parse_u64_at(s: str, start: u64) -> u64 {
+    let v: u64 = 0
+    let i = start
+    while i < s.len() && s.byte(i) == 32u8 { i += 1 }
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { break }
+        v = v * 10 + (b - 48u8).to_u64()
+        i += 1
+    }
+    v
+}
+
+priv fn find_num(s: str, key: str, def: u64) -> u64 {
+    let k = find_sub(s, "\"${key}\"", 0)
+    if k < 0 { return def.clone() }
+    let c = find_sub(s, ":", k.to_u64())
+    if c < 0 { return def.clone() }
+    parse_u64_at(s, (c + 1).to_u64())
+}
+
+priv fn find_str(s: str, key: str, def: str) -> str {
+    let k = find_sub(s, "\"${key}\"", 0)
+    if k < 0 { return def.clone() }
+    let c = find_sub(s, ":", k.to_u64())
+    if c < 0 { return def.clone() }
+    let q1 = find_sub(s, "\"", (c + 1).to_u64())
+    if q1 < 0 { return def.clone() }
+    let q2 = find_sub(s, "\"", (q1 + 1).to_u64())
+    if q2 < 0 { return def.clone() }
+    s[(q1 + 1).to_u64()..q2.to_u64()].clone()
+}
+
+priv fn find_hex(s: str, key: str, def: u32) -> u32 {
+    let v = find_str(s, key, "")
+    if v.len() < 7 { return def.clone() }
+    let digits = if v.len() >= 9 { 8 } else { 6 }
+    let out: u64 = 0
+    let i: u64 = 0
+    while i < digits {
+        out = out * 16 + hex_val(v.byte(1 + i))
+        i += 1
+    }
+    if digits == 6 { out += 4278190080 }
+    out.to_u32()
+}
+
+pub fn parse_theme_text(text: str) -> ThemeColors {
+    ThemeColors {
+        bg: find_hex(text, "bg", 4060678409u32)
+        fg: find_hex(text, "fg", 4293124573u32)
+        accent: find_hex(text, "accent", 4294918744u32)
+        sel: find_hex(text, "selected", 872366680u32)
+    }
+}
+
+pub fn parse_config_text(text: str) -> Config {
+    let cfg = Config {}
+    cfg.vk_up = find_num(text, "vkUp", 175).to_u32()
+    cfg.vk_down = find_num(text, "vkDown", 174).to_u32()
+    cfg.vk_press = find_num(text, "vkPress", 173).to_u32()
+    cfg.step_permille = find_num(text, "stepPermille", 20)
+    cfg.menu_idle_ms = find_num(text, "menuIdleMs", 3000)
+    cfg.long_press_ms = find_num(text, "longPressMs", 1500)
+    cfg.double_tap_ms = find_num(text, "doubleTapMs", 350)
+    cfg.osd_idle_ms = find_num(text, "osdIdleMs", 3000)
+    cfg.theme = find_str(text, "theme", "blood")
+    cfg.last_pid = find_num(text, "lastPid", 0).to_u32()
+    cfg
+}
+
+fn config_to_json(cfg: Config) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\n")
+    b.push_str("  \"vkUp\": ${cfg.vk_up},\n")
+    b.push_str("  \"vkDown\": ${cfg.vk_down},\n")
+    b.push_str("  \"vkPress\": ${cfg.vk_press},\n")
+    b.push_str("  \"stepPermille\": ${cfg.step_permille},\n")
+    b.push_str("  \"menuIdleMs\": ${cfg.menu_idle_ms},\n")
+    b.push_str("  \"longPressMs\": ${cfg.long_press_ms},\n")
+    b.push_str("  \"doubleTapMs\": ${cfg.double_tap_ms},\n")
+    b.push_str("  \"osdIdleMs\": ${cfg.osd_idle_ms},\n")
+    b.push_str("  \"theme\": \"${cfg.theme}\",\n")
+    b.push_str("  \"lastPid\": ${cfg.last_pid}\n")
+    b.push_str("}\n")
+    try { b.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+fn app_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("APPDATA") {
+        .Some(a) => "${a}\\BloodKnob"
+        .None => "BloodKnob"
+    }
+}
+
+fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } {
+    let path = "${app_dir()}\\config.json"
+    let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+    parse_config_text(text)
+}
+
+fn save_config(cfg: Config) needs { std.sys.Env, std.sys.Fs } {
+    let dir = app_dir()
+    let made = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+    if made {
+        let gone = try { std.sys.write_text("${dir}\\config.json", config_to_json(cfg))?; true } catch { std.sys.IoError { .. } => false }
+        let _ = gone
+    }
+}
+
+fn load_theme(cfg: Config) -> ThemeColors needs { std.sys.Env, std.sys.Fs } {
+    let path = "${app_dir()}\\themes\\${cfg.theme}.json"
+    let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+    if text.len() == 0 { parse_theme_text(BLOOD_THEME_TEXT) } else { parse_theme_text(text) }
+}
+
+priv fn pid_at(idx: i32) -> u32 needs { Bk } {
+    let p = Bk.audio_pid(idx)
+    if p <= 0 { 0u32 } else { p.to_u64().to_u32() }
+}
+
+priv fn name_at(idx: i32) -> str needs { Bk } {
+    let buf: [u8; 128] = [0u8; 128]
+    let n = Bk.audio_name(idx, mut buf)
+    if n <= 0 { return "" }
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let lim = if n.to_u64() > 127 { 127 } else { n.to_u64() }
+    while i < lim {
+        if buf[i] != 0u8 { b.push_byte(buf[i]) }
+        i += 1
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn show_volume(title: str, permille: i64, muted: bool) needs { Bk, std.mem.Arena } {
+    let cs = std.ffi.CStr.from_str(title) ?? c"BloodKnob"
+    Bk.osd_volume(cs, clamp_permille(permille).to_i32(), if muted { 1 } else { 0 })
+}
+
+priv fn hide_osd(mut s: Svc) needs { Bk } {
+    if s.osd_shown {
+        Bk.osd_hide()
+        s.osd_shown = false
+    }
+}
+
+priv fn refresh() -> i64 needs { Bk } {
+    Bk.audio_refresh().to_i64()
+}
+
+priv fn initial_selection(cfg: Config) -> u64 needs { Bk } {
+    if cfg.last_pid != 0u32 {
+        let f = Bk.audio_find_pid(cfg.last_pid)
+        if f > 0 { return f.to_u64() }
+    }
+    0
+}
+
+fn do_long(mut s: Svc, cfg: Config, tick: u64) needs { Bk, std.mem.Arena, std.sys.Env, std.sys.Fs } {
+    let n = refresh()
+    if n <= 0 { return }
+    if s.mode == M_IDLE {
+        let vol = Bk.audio_volume(0).to_i64()
+        let mute = Bk.audio_mute(0) != 0
+        Bk.audio_set_mute_pid(0u32, if mute { 0 } else { 1 })
+        show_volume("Master", vol, !mute)
+        s.osd_shown = true
+    } else if s.mode == M_MENU {
+        let pid = pid_at(s.selected.to_i32())
+        let mute = Bk.audio_mute(s.selected.to_i32()) != 0
+        Bk.audio_set_mute_pid(pid, if mute { 0 } else { 1 })
+        refresh()
+        let f = Bk.audio_find_pid(pid)
+        if f >= 0 { s.selected = f.to_u64() }
+        Bk.osd_menu(s.selected.to_i32())
+        s.osd_shown = true
+    } else {
+        let f = Bk.audio_find_pid(s.target_pid)
+        if f >= 0 {
+            let mute = Bk.audio_mute(f) != 0
+            Bk.audio_set_mute_pid(s.target_pid, if mute { 0 } else { 1 })
+            refresh()
+            let g = Bk.audio_find_pid(s.target_pid)
+            if g >= 0 {
+                show_volume(name_at(g), Bk.audio_volume(g).to_i64(), Bk.audio_mute(g) != 0)
+                s.osd_shown = true
+            }
+        }
+    }
+    s.last_activity = tick
+}
+
+fn do_tap(mut s: Svc, mut cfg: Config, tick: u64) needs { Bk, std.mem.Arena, std.sys.Env, std.sys.Fs } {
+    if s.mode == M_IDLE {
+        let n = refresh()
+        if n <= 0 { return }
+        s.selected = initial_selection(cfg)
+        s.mode = M_MENU
+        Bk.osd_menu(s.selected.to_i32())
+        s.osd_shown = true
+        s.last_activity = tick
+    } else if s.mode == M_MENU {
+        let pid = pid_at(s.selected.to_i32())
+        s.target_pid = pid
+        s.mode = M_CONTROL
+        s.pending_tap = 0
+        refresh()
+        let f = Bk.audio_find_pid(pid)
+        if f >= 0 {
+            show_volume(name_at(f), Bk.audio_volume(f).to_i64(), Bk.audio_mute(f) != 0)
+            s.osd_shown = true
+        }
+        cfg.last_pid = pid
+        save_config(cfg)
+        s.last_activity = tick
+    } else {
+        if s.pending_tap != 0 && tick - s.pending_tap <= cfg.double_tap_ms {
+            s.pending_tap = 0
+            let n = refresh()
+            if n > 0 {
+                let f = Bk.audio_find_pid(s.target_pid)
+                s.selected = if f >= 0 { f.to_u64() } else { 0 }
+                s.mode = M_MENU
+                Bk.osd_menu(s.selected.to_i32())
+                s.osd_shown = true
+            }
+        } else {
+            s.pending_tap = tick
+        }
+        s.last_activity = tick
+    }
+}
+
+fn do_rotate(mut s: Svc, cfg: Config, dir: i64, tick: u64) needs { Bk, std.mem.Arena } {
+    let step = cfg.step_permille.to_i64()
+    if s.mode == M_IDLE {
+        let n = refresh()
+        if n <= 0 { return }
+        let vol = Bk.audio_volume(0).to_i64()
+        let nv = clamp_permille(vol + dir * step)
+        Bk.audio_set_volume_pid(0u32, nv.to_i32())
+        show_volume("Master", nv, false)
+        s.osd_shown = true
+    } else if s.mode == M_MENU {
+        let n = refresh()
+        if n <= 0 { return }
+        let count = n.to_u64()
+        s.selected = if dir > 0 { wrap_next(s.selected, count) } else { wrap_prev(s.selected, count) }
+        Bk.osd_menu(s.selected.to_i32())
+        s.osd_shown = true
+    } else {
+        let n = refresh()
+        if n <= 0 { return }
+        let f = Bk.audio_find_pid(s.target_pid)
+        if f < 0 {
+            s.target_pid = 0u32
+            let vol = Bk.audio_volume(0).to_i64()
+            let nv = clamp_permille(vol + dir * step)
+            Bk.audio_set_volume_pid(0u32, nv.to_i32())
+            show_volume("Master", nv, false)
+        } else {
+            let vol = Bk.audio_volume(f).to_i64()
+            let nv = clamp_permille(vol + dir * step)
+            Bk.audio_set_volume_pid(s.target_pid, nv.to_i32())
+            show_volume(name_at(f), nv, false)
+        }
+        s.osd_shown = true
+    }
+    s.last_activity = tick
+}
+
+priv fn remaining_ms(deadline: u64, now: u64) -> i64 {
+    if deadline <= now { 0 } else { (deadline - now).to_i64() }
+}
+
+fn run_service() -> u8 needs { Bk, std.mem.Arena, std.sys.Env, std.sys.Fs } {
+    if Bk.single_instance() == 0 { return 0 }
+    let cfg = load_config()
+    let theme = load_theme(cfg)
+    Bk.osd_theme(theme.bg, theme.fg, theme.accent, theme.sel)
+    Bk.hook_start(cfg.vk_up.to_i64().to_i32(), cfg.vk_down.to_i64().to_i32(), cfg.vk_press.to_i64().to_i32())
+    Bk.tray_start()
+    let s = Svc {}
+    let exit = false
+    while !exit {
+        let now = Bk.tick_ms()
+        let to: i64 = 1000
+        if s.has_press && !s.long_fired {
+            to = remaining_ms(s.press_tick + cfg.long_press_ms, now)
+        }
+        if s.pending_tap != 0 {
+            let cand = remaining_ms(s.pending_tap + cfg.double_tap_ms, now)
+            if cand < to { to = cand }
+        }
+        if s.mode == M_MENU {
+            let cand = remaining_ms(s.last_activity + cfg.menu_idle_ms, now)
+            if cand < to { to = cand }
+        }
+        if s.osd_shown {
+            let cand = remaining_ms(s.last_activity + cfg.osd_idle_ms, now)
+            if cand < to { to = cand }
+        }
+        Bk.wait_event(to.to_i32())
+        let packed = Bk.next_event_packed()
+        while packed != 0 {
+            let code = packed & 4294967295u64
+            let tick = packed >> 32
+            if code == EV_PRESS_DOWN {
+                s.has_press = true
+                s.press_tick = tick
+                s.long_fired = false
+            } else if code == EV_PRESS_UP {
+                if s.has_press {
+                    let dur = tick - s.press_tick
+                    s.has_press = false
+                    if !s.long_fired {
+                        if is_long_press(dur, cfg.long_press_ms) {
+                            do_long(mut s, cfg, tick)
+                        } else {
+                            do_tap(mut s, mut cfg, tick)
+                        }
+                    }
+                    s.long_fired = false
+                }
+            } else if code == EV_UP {
+                do_rotate(mut s, cfg, 1, tick)
+            } else if code == EV_DOWN {
+                do_rotate(mut s, cfg, -1, tick)
+            } else if code == EV_TRAY_EXIT {
+                exit = true
+            } else if code == EV_TRAY_RESTART {
+                Bk.relaunch_self()
+                exit = true
+            }
+            packed = Bk.next_event_packed()
+        }
+        let now2 = Bk.tick_ms()
+        if s.has_press && !s.long_fired && now2 - s.press_tick >= cfg.long_press_ms {
+            do_long(mut s, cfg, now2)
+            s.long_fired = true
+        }
+        if s.pending_tap != 0 && now2 - s.pending_tap >= cfg.double_tap_ms {
+            s.pending_tap = 0
+        }
+        if s.mode == M_MENU && now2 - s.last_activity >= cfg.menu_idle_ms {
+            s.mode = M_IDLE
+            hide_osd(mut s)
+        }
+        if s.mode != M_MENU && s.osd_shown && now2 - s.last_activity >= cfg.osd_idle_ms {
+            hide_osd(mut s)
+        }
+        if Bk.hook_alive() == 0 && !exit {
+            Bk.hook_start(cfg.vk_up.to_i64().to_i32(), cfg.vk_down.to_i64().to_i32(), cfg.vk_press.to_i64().to_i32())
+        }
+    }
+    Bk.osd_hide()
+    Bk.tray_stop()
+    Bk.hook_stop()
+    0
+}
+
+@derive(Copy, Eq) pub enum CfgMsg { ToggleAuto, StepMinus, StepPlus, MenuMinus, MenuPlus, LongMinus, LongPlus, DoubleMinus, DoublePlus, ThemeNext, SaveRestart, Close }
+
+@derive(Copy)
+pub struct CfgState {
+    auto: bool = false
+    step_pct: u64 = 2
+    menu_s: u64 = 3
+    long_ms: u64 = 1500
+    double_ms: u64 = 350
+    theme_idx: u64 = 0
+}
+
+fn cfg_draw(s: CfgState, mut v: ui.View<CfgMsg>) {
+    let t = ui.Theme.dark()
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(24.0) })
+    let title = v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD) })
+    let muted = v.style(ui.Style { color: .Some(t.muted) })
+    let card = v.style(ui.Style { radius: 12.0, corners: .Squircle, bg: .Some(t.surface), border_w: 1.0, border: .Some(t.border), clip_children: true })
+    v.col("root", ui.Box { h: .Fill, gap: 14.0, style: root }) { mut v =>
+        v.text("title", "BloodKnob", title)
+        v.text("sub", "Volumen por aplicacion con tu knob", muted)
+        v.col("card", ui.Box { style: card }) { mut v =>
+            ui.kit.switch(mut v, "auto", "Iniciar con Windows", s.auto, .ToggleAuto, .Dark)
+            ui.kit.divider_h(mut v, "d1", .Dark)
+            v.row("step", ui.Box { align: .Center }) { mut v =>
+                v.text("stepl", "Paso de volumen", muted)
+                v.space()
+                v.button("stepm", "-", .StepMinus)
+                v.text("stepv", "${s.step_pct} %", muted)
+                v.button("stepp", "+", .StepPlus)
+            }
+            v.row("menu", ui.Box { align: .Center }) { mut v =>
+                v.text("menul", "Menu desaparece a los", muted)
+                v.space()
+                v.button("menum", "-", .MenuMinus)
+                v.text("menuv", "${s.menu_s} s", muted)
+                v.button("menup", "+", .MenuPlus)
+            }
+            v.row("long", ui.Box { align: .Center }) { mut v =>
+                v.text("longl", "Pulsacion larga (mute)", muted)
+                v.space()
+                v.button("longm", "-", .LongMinus)
+                v.text("longv", "${s.long_ms} ms", muted)
+                v.button("longp", "+", .LongPlus)
+            }
+            v.row("dbl", ui.Box { align: .Center }) { mut v =>
+                v.text("dbll", "Ventana doble tap", muted)
+                v.space()
+                v.button("dblm", "-", .DoubleMinus)
+                v.text("dblv", "${s.double_ms} ms", muted)
+                v.button("dblp", "+", .DoublePlus)
+            }
+            v.row("theme", ui.Box { align: .Center }) { mut v =>
+                v.text("themel", "Tema", muted)
+                v.space()
+                v.button("themen", THEMES[s.theme_idx], .ThemeNext)
+            }
+        }
+        v.row("actions", ui.Box { align: .Center }) { mut v =>
+            v.space()
+            v.button("close", "Cerrar", .Close)
+            v.button("save", "Guardar y reiniciar", .SaveRestart)
+        }
+        v.text("hint", "Los temas viven en %APPDATA%\\BloodKnob\\themes\\<nombre>.json", muted)
+    }
+}
+
+fn cfg_on(mut s: CfgState, move msg: CfgMsg, mut cmds: ui.Cmds<CfgMsg>) needs { Bk, std.sys.Env, std.sys.Fs } {
+    match msg {
+        .ToggleAuto => { s.auto = !s.auto; let _st = Bk.autostart_set(if s.auto { 1 } else { 0 }); let _ = _st; () }
+        .StepMinus => { if s.step_pct > 1 { s.step_pct -= 1 } }
+        .StepPlus => { if s.step_pct < 20 { s.step_pct += 1 } }
+        .MenuMinus => { if s.menu_s > 1 { s.menu_s -= 1 } }
+        .MenuPlus => { if s.menu_s < 15 { s.menu_s += 1 } }
+        .LongMinus => { if s.long_ms > 500 { s.long_ms -= 250 } }
+        .LongPlus => { if s.long_ms < 3000 { s.long_ms += 250 } }
+        .DoubleMinus => { if s.double_ms > 150 { s.double_ms -= 50 } }
+        .DoublePlus => { if s.double_ms < 800 { s.double_ms += 50 } }
+        .ThemeNext => { s.theme_idx = (s.theme_idx + 1) % 3 }
+        .SaveRestart => {
+            let cfg = load_config()
+            cfg.step_permille = s.step_pct * 10
+            cfg.menu_idle_ms = s.menu_s * 1000
+            cfg.long_press_ms = s.long_ms
+            cfg.double_tap_ms = s.double_ms
+            cfg.theme = THEMES[s.theme_idx].clone()
+            save_config(cfg)
+            Bk.relaunch_self()
+            cmds.quit()
+        }
+        .Close => cmds.quit()
+    }
+}
+
+fn run_config_ui() -> u8 needs { Bk, std.sys.Env, std.sys.Fs, ui.WindowHost } {
+    let cfg = load_config()
+    let st = CfgState {}
+    st.auto = Bk.autostart_get() != 0
+    st.step_pct = cfg.step_permille / 10
+    if st.step_pct == 0 { st.step_pct = 2 }
+    st.menu_s = cfg.menu_idle_ms / 1000
+    if st.menu_s == 0 { st.menu_s = 3 }
+    st.long_ms = cfg.long_press_ms
+    st.double_ms = cfg.double_tap_ms
+    if cfg.theme == "graphite" { st.theme_idx = 1 }
+    if cfg.theme == "paper" { st.theme_idx = 2 }
+    ui.app.run("BloodKnob - Configuracion", 460.0, 520.0, st, cfg_draw, cfg_on)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Bk, std.mem.Arena, ui.WindowHost } {
+        let args = std.os.args()
+        let want_config = false
+        let i: u64 = 0
+        while i < args.len() {
+            if args[i] == "--config" { want_config = true }
+            i += 1
+        }
+        if want_config { run_config_ui() } else { run_service() }
+    }
+}
+
+test "clamp and wrap" {
+    assert clamp_permille(-5) == 0
+    assert clamp_permille(1500) == 1000
+    assert wrap_next(2, 3) == 0
+    assert wrap_prev(0, 3) == 2
+    assert is_long_press(1500, 1500)
+    assert !is_long_press(1499, 1500)
+}
+
+test "config text round trip" {
+    let cfg = parse_config_text("{\"vkUp\":175,\"stepPermille\":30,\"menuIdleMs\":4000,\"theme\":\"paper\",\"lastPid\":42}")
+    assert cfg.vk_up == 175u32
+    assert cfg.step_permille == 30
+    assert cfg.menu_idle_ms == 4000
+    assert cfg.theme == "paper"
+    assert cfg.last_pid == 42u32
+    let back = parse_config_text(config_to_json(cfg))
+    assert back.vk_up == cfg.vk_up
+    assert back.step_permille == cfg.step_permille
+    assert back.menu_idle_ms == cfg.menu_idle_ms
+    assert back.long_press_ms == cfg.long_press_ms
+    assert back.double_tap_ms == cfg.double_tap_ms
+    assert back.osd_idle_ms == cfg.osd_idle_ms
+    assert back.theme == cfg.theme
+    assert back.last_pid == cfg.last_pid
+}
+
+test "theme defaults are blood palette" {
+    let t = parse_theme_text(BLOOD_THEME_TEXT)
+    assert t.bg == 4060678409u32
+    assert t.accent == 4294918744u32
+}
