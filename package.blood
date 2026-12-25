@@ -1,6 +1,6 @@
 Package {
     name: "bloodknob"
-    version: "0.2.0"
+    version: "0.3.0"
     entry: "bloodknob.main"
     toolchain: "0.0.22"
     deps: [
@@ -12,7 +12,7 @@ Package {
         windows: Link {
             c_sources: ["native/bloodknob_win.c"]
             c_flags: ["-std=c23", "-Wall", "-Wextra", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS"]
-            libs: ["user32", "kernel32", "ole32", "gdi32", "shell32", "advapi32"]
+            libs: ["user32", "kernel32", "ole32", "gdi32", "shell32", "advapi32", "winmm"]
         }
     }
 }

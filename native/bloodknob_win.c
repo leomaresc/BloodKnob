@@ -6,6 +6,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <mmsystem.h>
 #include <shellapi.h>
 #include <mmdeviceapi.h>
 #include <audiopolicy.h>
@@ -502,10 +503,12 @@ static void bk_surf_fill_rounded(HDC dc, int w, int h, unsigned int argb) {
   SelectObject(dc, op); SelectObject(dc, ob); DeleteObject(pen); DeleteObject(br);
   (void)bk_blend_argb_over;
 }
+static float bk_present_scale = 1.0f;
+static int bk_present_yoff = 0;
 static void bk_surf_present(BkSurf *s) {
   unsigned int *px = (unsigned int *)s->bits;
   size_t n = (size_t)s->w * (size_t)s->h;
-  for (size_t i = 0; i < n; i++) { unsigned int v = px[i]; unsigned int a = v >> 24; if (!a) continue; unsigned int r = (((v >> 16) & 0xFFu) * a) / 255; unsigned int g = (((v >> 8) & 0xFFu) * a) / 255; unsigned int b = ((v & 0xFFu) * a) / 255; px[i] = (a << 24) | (r << 16) | (g << 8) | b; }
+  for (size_t i = 0; i < n; i++) { unsigned int v = px[i]; unsigned int a = v >> 24; if (!a) continue; unsigned int a2 = (unsigned int)((float)a * bk_present_scale); unsigned int r = (((v >> 16) & 0xFFu) * a2) / 255; unsigned int g = (((v >> 8) & 0xFFu) * a2) / 255; unsigned int b = ((v & 0xFFu) * a2) / 255; px[i] = (a2 << 24) | (r << 16) | (g << 8) | b; }
   HWND hwnd = bk_osd_ensure();
   if (hwnd) {
     RECT rc; memset(&rc, 0, sizeof(rc));
@@ -520,7 +523,7 @@ static void bk_surf_present(BkSurf *s) {
     if (bk_osd_pos == 1) { x = rc.left + 12; }
     else if (bk_osd_pos == 2) { x = rc.right - s->w - 12; }
     else if (bk_osd_pos == 3) { y = rc.top + 12; }
-    POINT dst; dst.x = x; dst.y = y; SIZE sz; sz.cx = s->w; sz.cy = s->h; POINT src; src.x = 0; src.y = 0;
+    POINT dst; dst.x = x; dst.y = y + bk_present_yoff; SIZE sz; sz.cx = s->w; sz.cy = s->h; POINT src; src.x = 0; src.y = 0;
     BLENDFUNCTION bf; bf.BlendOp = AC_SRC_OVER; bf.BlendFlags = 0; bf.SourceConstantAlpha = 255; bf.AlphaFormat = AC_SRC_ALPHA;
     UpdateLayeredWindow(hwnd, NULL, &dst, &sz, s->dc, &src, 0, &bf, ULW_ALPHA);
     SetWindowPos(hwnd, HWND_TOPMOST, x, y, s->w, s->h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -645,7 +648,53 @@ static void bk_initials(const wchar_t *name, wchar_t *out) {
   }
   if (!out[0]) out[0] = L'?';
 }
-static HICON bk_icon_for_idx(int idx, int is_master) {
+static float bk_ease_out(float t) { float u = 1.0f - t; return 1.0f - u * u * u; }
+static unsigned char bk_wav[16384];
+static void bk_tone(float f0, float f1, int ms, int vol) {
+  const int rate = 22050;
+  int n = rate * ms / 1000;
+  if (n > 7000) n = 7000;
+  unsigned char *h = bk_wav;
+  unsigned int data_bytes = (unsigned int)(n * 2);
+  memcpy(h, "RIFF", 4); unsigned int v = 36 + data_bytes; memcpy(h + 4, &v, 4); memcpy(h + 8, "WAVE", 4);
+  memcpy(h + 12, "fmt ", 4); unsigned int ssz = 16; memcpy(h + 16, &ssz, 4);
+  unsigned short fmt = 1, ch = 1; unsigned int sr = (unsigned int)rate, brate = (unsigned int)(rate * 2);
+  unsigned short ba = 2, bits = 16;
+  memcpy(h + 20, &fmt, 2); memcpy(h + 22, &ch, 2); memcpy(h + 24, &sr, 4); memcpy(h + 28, &brate, 4); memcpy(h + 32, &ba, 2); memcpy(h + 34, &bits, 2);
+  memcpy(h + 36, "data", 4); memcpy(h + 40, &data_bytes, 4);
+  short *samples = (short *)(h + 44);
+  float phase = 0.0f;
+  const float two_pi = 6.283185307179586f;
+  for (int i = 0; i < n; i++) {
+    float t = n > 1 ? (float)i / (float)(n - 1) : 0.0f;
+    float freq = f0 + (f1 - f0) * t;
+    phase += two_pi * freq / (float)rate;
+    float env = (float)vol / 100.0f;
+    float attack = t < 0.08f ? t / 0.08f : 1.0f;
+    float decay = 1.0f - 0.72f * t;
+    float s = sinf(phase) * env * attack * decay;
+    long sv = (long)(s * 32767.0f);
+    if (sv > 32767) sv = 32767; if (sv < -32768) sv = -32768;
+    samples[i] = (short)sv;
+  }
+  PlaySoundA((LPCSTR)bk_wav, NULL, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+}
+void bk_ui_sound(int kind) {
+  switch (kind) {
+    case 0: bk_tone(1900.0f, 1500.0f, 35, 16); break;
+    case 1: bk_tone(520.0f, 880.0f, 120, 26); break;
+    case 2: bk_tone(880.0f, 1320.0f, 90, 24); break;
+    case 3: bk_tone(720.0f, 420.0f, 90, 22); break;
+    case 4: bk_tone(300.0f, 140.0f, 110, 30); break;
+    case 5: bk_tone(420.0f, 760.0f, 100, 26); break;
+    case 6: bk_tone(2400.0f, 2000.0f, 22, 9); break;
+    default: break;
+  }
+}
+static void bk_pset(BkSurf *s, int x, int y, unsigned int argb) {
+  if (x < 0 || y < 0 || x >= s->w || y >= s->h) return;
+  ((unsigned int *)s->bits)[y * s->w + x] = argb;
+}static HICON bk_icon_for_idx(int idx, int is_master) {
   if (is_master || idx < 0 || idx >= bk_sess_count) return NULL;
   BkSess *s = &bk_sess[idx];
   if (s->icon) return s->icon;
@@ -659,12 +708,12 @@ static HICON bk_icon_for_idx(int idx, int is_master) {
   bk_fill_rr(s->dc, x, y, x + sz, y + sz, 9, tile);
   bk_rect_gloss(s, x, y, x + sz, y + sz, 9.0f);
   if (icon) { DrawIconEx(s->dc, x + 3, y + 3, icon, sz - 6, sz - 6, 0, NULL, DI_NORMAL); return; }
-  HFONT f = bk_font_face(L"Bahnschrift", -13, FW_SEMIBOLD);
+  HFONT f = bk_font_face(L"Bahnschrift", -11, FW_SEMIBOLD);
   RECT rc = {x, y - 1, x + sz, y + sz};
-  bk_draw_text(s->dc, ini, &rc, selected ? 0xFFFFFFFFu : bk_blend_argb_over(bk_th_fg, bk_th_bg, 200u), f, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+  bk_draw_text(s->dc, ini, &rc, selected ? 0xFFFFFFFFu : bk_blend_argb_over(bk_th_fg, bk_th_bg, 200u), f, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
   if (f) DeleteObject(f);
 }
-void bk_osd_menu(int selected) {
+static void bk_draw_menu(int selected, int pill_top) {
   bk_osd_ensure();
   int total = bk_total_count();
   int rows = total > 0 ? total : 1;
@@ -694,6 +743,23 @@ void bk_osd_menu(int selected) {
   HFONT f_rowb = bk_font_face(L"Segoe UI Variable Text", -15, FW_SEMIBOLD);
   HFONT f_pct = bk_font_face(L"Consolas", -13, FW_NORMAL);
   HFONT f_pctb = bk_font_face(L"Consolas", -13, FW_BOLD);
+  {
+    unsigned int hl = bk_blend_argb_over(bk_th_fg, bk_th_bg, 36u) | 0xFF000000u;
+    unsigned int hl2 = bk_blend_argb_over(bk_th_fg, bk_th_bg, 52u) | 0xFF000000u;
+    int hy = top_pad + title_h - 1;
+    for (int hx = 18; hx < w - 18; hx++) bk_pset(&s, hx, hy, hl2);
+    for (int ri = 0; ri + 1 < rows; ri++) {
+      int ry = top_pad + title_h + (ri + 1) * row_h;
+      for (int hx = 18; hx < w - 18; hx++) bk_pset(&s, hx, ry, hl);
+    }
+  }
+  int pill_y = pill_top >= 0 ? pill_top : (top_pad + title_h + sel * row_h + 2);
+  if (total > 0) {
+    unsigned int halo = bk_blend_argb_over(bk_th_accent, bk_th_bg, 64u);
+    bk_fill_rr(s.dc, 5, pill_y - 3, w - 5, pill_y + 41, 23, halo);
+    bk_fill_rr(s.dc, 8, pill_y, w - 8, pill_y + 38, 20, bk_th_accent);
+    bk_rect_gloss(&s, 5, pill_y - 3, w - 5, pill_y + 41, 23.0f);
+  }
   for (int i = 0; i < rows; i++) {
     int y = top_pad + title_h + i * row_h;
     int is_sel = total > 0 && i == sel;
@@ -706,10 +772,6 @@ void bk_osd_menu(int selected) {
       { int mm, aa; if (bk_resolve(i, &mm, &aa)) tile_icon = bk_icon_for_idx(aa, mm); }
       muted = bk_audio_mute(i) == 1;
       vol = bk_audio_volume(i);
-    }
-    if (is_sel) {
-      bk_fill_rr(s.dc, 8, y + 2, w - 8, y + row_h - 2, 20, bk_th_accent);
-      bk_rect_gloss(&s, 8, y + 2, w - 8, y + row_h - 2, 20.0f);
     }
     bk_draw_tile(&s, 18, y + 7, 28, name, is_sel, tile_icon);
     unsigned int name_col = bk_th_fg;
@@ -729,7 +791,7 @@ void bk_osd_menu(int selected) {
   bk_surf_present(&s);
   bk_surf_end(&s);
 }
-void bk_osd_volume(const char *titleUtf8, int permille, int muted) {
+static void bk_draw_volume(const char *titleUtf8, int permille, int muted) {
   bk_osd_ensure();
   int w = 360, h = 100;
   wchar_t title[256]; title[0] = 0;
@@ -777,6 +839,66 @@ void bk_osd_volume(const char *titleUtf8, int permille, int muted) {
   bk_surf_present(&s);
   bk_surf_end(&s);
 }
-void bk_osd_hide(void) { if (bk_osd_hwnd && IsWindow(bk_osd_hwnd)) ShowWindow(bk_osd_hwnd, SW_HIDE); }
+static int bk_menu_open = 0;
+static int bk_last_sel = -1;
+static float bk_pill_float = -1.0f;
+void bk_osd_menu(int selected) {
+  bk_osd_ensure();
+  int total = bk_total_count();
+  int sel = total > 0 ? selected : 0;
+  if (sel < 0) sel = 0; if (total > 0 && sel >= total) sel = total - 1;
+  int target = 10 + 30 + sel * 42 + 2;
+  if (!bk_menu_open) {
+    for (int i = 0; i < 10; i++) {
+      float t = (float)(i + 1) / 10.0f;
+      float e = bk_ease_out(t);
+      bk_present_scale = e;
+      bk_present_yoff = (int)((1.0f - e) * 14.0f + 0.5f);
+      bk_draw_menu(sel, (int)((float)target - 12.0f * (1.0f - e) + 0.5f));
+      Sleep(16);
+    }
+    bk_present_scale = 1.0f; bk_present_yoff = 0;
+    bk_menu_open = 1; bk_pill_float = (float)target;
+  } else if (sel != bk_last_sel && bk_pill_float >= 0.0f) {
+    bk_ui_sound(0);
+    float from = bk_pill_float;
+    for (int i = 0; i < 8; i++) {
+      float t = (float)(i + 1) / 8.0f;
+      float e = bk_ease_out(t);
+      bk_draw_menu(sel, (int)(from + ((float)target - from) * e + 0.5f));
+      Sleep(14);
+    }
+    bk_pill_float = (float)target;
+  } else {
+    bk_draw_menu(sel, target);
+    bk_pill_float = (float)target;
+  }
+  bk_last_sel = sel;
+}
+static int bk_disp_vol = -1;
+static int bk_disp_muted = 0;
+static wchar_t bk_disp_title[256];
+void bk_osd_volume(const char *titleUtf8, int permille, int muted) {
+  int vol = bk_clamp_in(permille);
+  wchar_t title[256]; title[0] = 0;
+  if (titleUtf8 && titleUtf8[0]) { int need = MultiByteToWideChar(CP_UTF8, 0, titleUtf8, -1, NULL, 0); if (need > 1) MultiByteToWideChar(CP_UTF8, 0, titleUtf8, -1, title, need < 256 ? need : 256); }
+  if (!title[0]) lstrcpyW(title, L"BloodKnob");
+  int same = bk_disp_vol >= 0 && muted == bk_disp_muted && wcscmp(title, bk_disp_title) == 0;
+  if (same && vol != bk_disp_vol) {
+    bk_ui_sound(6);
+    int from = bk_disp_vol;
+    for (int i = 0; i < 6; i++) {
+      float t = (float)(i + 1) / 6.0f;
+      float e = bk_ease_out(t);
+      int dv = from + (int)(((float)(vol - from) * e) + (vol >= from ? 0.5f : -0.5f));
+      bk_draw_volume(titleUtf8, dv, muted);
+      Sleep(12);
+    }
+  } else {
+    bk_draw_volume(titleUtf8, vol, muted);
+  }
+  bk_disp_vol = vol; bk_disp_muted = muted;
+  lstrcpyW(bk_disp_title, title);
+}void bk_osd_hide(void) { bk_menu_open = 0; bk_last_sel = -1; bk_pill_float = -1.0f; bk_disp_vol = -1; bk_present_scale = 1.0f; bk_present_yoff = 0; if (bk_osd_hwnd && IsWindow(bk_osd_hwnd)) ShowWindow(bk_osd_hwnd, SW_HIDE); }
 
 

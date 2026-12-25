@@ -1,6 +1,6 @@
 ; BloodKnob Inno Setup script (per-user, no admin).
 #define MyAppName "BloodKnob"
-#define MyAppVersion "0.2.0"
+#define MyAppVersion "0.3.0"
 [Setup]
 AppId={{7B8E2E10-4C6A-4E5B-9A21-BLOODKNOB01}
 AppName={#MyAppName}

@@ -30,6 +30,7 @@ extern service Bk {
     fn osd_volume(title: std.ffi.CStr, permille: i32, muted: i32) = "bk_osd_volume"
     fn osd_hide() = "bk_osd_hide"
     fn osd_position(pos: i32) = "bk_osd_position"
+    fn ui_sound(kind: i32) = "bk_ui_sound"
 }
 
 const EV_UP: u64 = 1
@@ -285,12 +286,14 @@ fn do_long(mut s: Svc, cfg: Config, tick: u64) needs { Bk, std.mem.Arena, std.sy
         let vol = Bk.audio_volume(0).to_i64()
         let mute = Bk.audio_mute(0) != 0
         Bk.audio_set_mute_pid(0u32, if mute { 0 } else { 1 })
+        Bk.ui_sound(if mute { 5 } else { 4 })
         show_volume("Master", vol, !mute)
         s.osd_shown = true
     } else if s.mode == M_MENU {
         let pid = pid_at(s.selected.to_i32())
         let mute = Bk.audio_mute(s.selected.to_i32()) != 0
         Bk.audio_set_mute_pid(pid, if mute { 0 } else { 1 })
+        Bk.ui_sound(if mute { 5 } else { 4 })
         refresh()
         let f = Bk.audio_find_pid(pid)
         if f >= 0 { s.selected = f.to_u64() }
@@ -301,6 +304,7 @@ fn do_long(mut s: Svc, cfg: Config, tick: u64) needs { Bk, std.mem.Arena, std.sy
         if f >= 0 {
             let mute = Bk.audio_mute(f) != 0
             Bk.audio_set_mute_pid(s.target_pid, if mute { 0 } else { 1 })
+            Bk.ui_sound(if mute { 5 } else { 4 })
             refresh()
             let g = Bk.audio_find_pid(s.target_pid)
             if g >= 0 {
@@ -319,9 +323,11 @@ fn do_tap(mut s: Svc, mut cfg: Config, tick: u64) needs { Bk, std.mem.Arena, std
         s.selected = initial_selection(cfg)
         s.mode = M_MENU
         Bk.osd_menu(s.selected.to_i32())
+        Bk.ui_sound(1)
         s.osd_shown = true
         s.last_activity = tick
     } else if s.mode == M_MENU {
+        Bk.ui_sound(2)
         let pid = pid_at(s.selected.to_i32())
         s.target_pid = pid
         s.mode = M_CONTROL
@@ -344,6 +350,7 @@ fn do_tap(mut s: Svc, mut cfg: Config, tick: u64) needs { Bk, std.mem.Arena, std
                 s.selected = if f >= 0 { f.to_u64() } else { 0 }
                 s.mode = M_MENU
                 Bk.osd_menu(s.selected.to_i32())
+                Bk.ui_sound(3)
                 s.osd_shown = true
             }
         } else {
@@ -501,12 +508,12 @@ pub struct CfgState {
 
 fn cfg_draw(s: CfgState, mut v: ui.View<CfgMsg>) {
     let t = ui.Theme.dark()
-    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(24.0) })
-    let title = v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD) })
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(28.0) })
+    let title = v.style(ui.Style { font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD), color: .Some(t.accent) })
     let muted = v.style(ui.Style { color: .Some(t.muted) })
-    let card = v.style(ui.Style { radius: 12.0, corners: .Squircle, bg: .Some(t.surface), border_w: 1.0, border: .Some(t.border), clip_children: true })
-    v.col("root", ui.Box { h: .Fill, gap: 14.0, style: root }) { mut v =>
-        v.text("title", "BloodKnob", title)
+    let card = v.style(ui.Style { radius: 20.0, corners: .Squircle, bg: .Some(t.surface), border_w: 1.0, border: .Some(t.border), clip_children: true, pad: ui.Insets.all(6.0) })
+    v.col("root", ui.Box { h: .Fill, gap: 16.0, style: root }) { mut v =>
+        v.text("title", "B L O O D K N O B", title)
         v.text("sub", "Volumen por aplicacion con tu knob", muted)
         v.col("card", ui.Box { style: card }) { mut v =>
             ui.kit.switch(mut v, "auto", "Iniciar con Windows", s.auto, .ToggleAuto, .Dark)
@@ -601,7 +608,7 @@ fn run_config_ui() -> u8 needs { Bk, std.sys.Env, std.sys.Fs, ui.WindowHost } {
     if cfg.theme == "graphite" { st.theme_idx = 1 }
     if cfg.theme == "paper" { st.theme_idx = 2 }
     st.pos_idx = pos_code(cfg.osd_pos).to_u64()
-    ui.app.run("BloodKnob - Configuracion", 460.0, 520.0, st, cfg_draw, cfg_on)
+    ui.app.run("BloodKnob - Configuracion", 460.0, 560.0, st, cfg_draw, cfg_on)
 }
 
 pub fn main() -> u8 {
